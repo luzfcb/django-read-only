@@ -12,7 +12,7 @@ from unittest import mock
 
 import pytest
 from django.contrib.sites.models import Site
-from django.db import connection, transaction
+from django.db import connection, transaction, OperationalError
 from django.db.backends.utils import CursorWrapper
 from django.test import SimpleTestCase, TestCase, override_settings
 from psycopg.sql import SQL, Composable
@@ -181,6 +181,108 @@ class DjangoReadOnlyTests(TestCase):
 
         with transaction.atomic():
             Site.objects.count()
+
+    def test_should_block_write_with_readonly_keyword(self):
+        django_read_only.disable_writes()
+        assert django_read_only.should_block("UPDATE my_table SET description = 'SELECT * FROM other_table'")
+
+    def test_should_block_multiple_semicolons(self):
+        django_read_only.disable_writes()
+        assert not django_read_only.should_block("SELECT * FROM my_table;;SELECT * FROM another_table")
+        assert django_read_only.should_block("SELECT * FROM my_table;;INSERT INTO my_table (id) VALUES (1)")
+
+    def test_should_block_no_trailing_semicolon(self):
+        django_read_only.disable_writes()
+        assert not django_read_only.should_block("SELECT * FROM my_table")
+        assert django_read_only.should_block("INSERT INTO my_table (id) VALUES (1)")
+
+    def test_should_block_leading_trailing_whitespace(self):
+        django_read_only.disable_writes()
+        assert not django_read_only.should_block("  SELECT * FROM my_table;  ")
+        assert django_read_only.should_block("  INSERT INTO my_table (id) VALUES (1);  ")
+
+    def test_should_block_case_insensitivity(self):
+        django_read_only.disable_writes()
+        assert not django_read_only.should_block("select * from my_table")
+        assert not django_read_only.should_block("Select * from my_table")
+        assert not django_read_only.should_block("SELECT * from my_table")
+
+        assert django_read_only.should_block("insert into my_table (id) values (1)")
+        assert django_read_only.should_block("Insert into my_table (id) values (1)")
+        assert django_read_only.should_block("INSERT into my_table (id) values (1)")
+
+    def test_should_block_sql_with_single_line_comment(self):
+        django_read_only.disable_writes()
+        sql = "SELECT * FROM my_table; -- This is a comment"
+        assert not django_read_only.should_block(sql)
+
+        sql = "INSERT INTO my_table (id) VALUES (1); -- This is a comment"
+        assert django_read_only.should_block(sql)
+
+    def test_should_block_sql_with_multi_line_comment(self):
+        django_read_only.disable_writes()
+        sql = "SELECT * FROM my_table; /* This is a multi-line comment */"
+        assert not django_read_only.should_block(sql)
+
+        sql = "INSERT INTO my_table (id) VALUES (1); /* This is a multi-line comment */"
+        assert django_read_only.should_block(sql)
+
+    def test_should_block_empty_sql(self):
+        django_read_only.disable_writes()
+        assert not django_read_only.should_block("")
+
+    def test_should_block_whitespace_sql(self):
+        django_read_only.disable_writes()
+        assert not django_read_only.should_block("   \n\t")
+
+    def test_should_block_complex_select_query(self):
+        sql = """
+            SELECT
+                user_tables.table_name,
+                't',
+                user_tab_comments.comments
+            FROM user_tables
+            LEFT OUTER JOIN
+                user_tab_comments
+                ON user_tab_comments.table_name = user_tables.table_name
+            WHERE
+                NOT EXISTS (
+                    SELECT 1
+                    FROM user_mviews
+                    WHERE user_mviews.mview_name = user_tables.table_name
+                )
+            UNION ALL
+            SELECT view_name, 'v', NULL FROM user_views
+            UNION ALL
+            SELECT mview_name, 'v', NULL FROM user_mviews
+        """
+
+        # This may fail on some DB backends, but we only care that
+        # should_block returns False.
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute(sql)
+        except OperationalError:
+            pass
+
+        assert not django_read_only.should_block(sql)
+
+    def test_disable_writes_allows_show(self):
+        django_read_only.disable_writes()
+
+        assert not django_read_only.should_block("SHOW TABLES")
+
+    def test_disable_writes_allows_describe(self):
+        django_read_only.disable_writes()
+
+        assert not django_read_only.should_block("DESCRIBE my_table")
+
+    def test_should_block_write_query_after_read_only(self):
+        django_read_only.disable_writes()
+
+        sql = "SELECT * FROM my_table; DROP TABLE my_table;"
+
+        assert django_read_only.should_block(sql)
 
     def test_enable_writes(self):
         django_read_only.enable_writes()

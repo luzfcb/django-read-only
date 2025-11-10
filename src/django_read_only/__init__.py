@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+
 import os
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -91,17 +93,49 @@ def should_block(sql: Any) -> bool:
         sql = sql.as_string(None)
     else:
         return True
-    return not sql.lstrip(" \n(").startswith(
-        (
-            "EXPLAIN ",
-            "PRAGMA ",
-            "ROLLBACK TO SAVEPOINT ",
-            "RELEASE SAVEPOINT ",
-            "SAVEPOINT ",
-            "SELECT ",
-            "SET ",
-        )
-    ) and sql not in ("BEGIN", "COMMIT", "ROLLBACK")
+
+    # Remove multi-line comments
+    sql = re.sub(r"/\*.*?\*/", "", sql, flags=re.DOTALL)
+    # Remove single-line comments
+    sql = re.sub(r"--.*$", "", sql, flags=re.MULTILINE)
+
+    # List of read-only keywords
+    read_only_keywords = [
+        "SELECT",
+        "EXPLAIN",
+        "PRAGMA",
+        "SHOW",
+        "DESCRIBE",
+    ]
+
+    # Transaction control statements are not blocked
+    transaction_control_keywords = [
+        "BEGIN",
+        "COMMIT",
+        "ROLLBACK",
+        "SAVEPOINT",
+        "RELEASE",
+    ]
+
+    # Split the SQL query into individual statements
+    statements = [s.strip() for s in sql.split(";") if s.strip()]
+
+    for statement in statements:
+        # Normalize the statement by converting to uppercase and splitting
+        sql_parts = statement.upper().split()
+        if not sql_parts:
+            continue
+
+        # Check the first word of the statement
+        first_word = sql_parts[0]
+
+        if first_word in transaction_control_keywords:
+            continue
+
+        if first_word not in read_only_keywords:
+            return True
+
+    return False
 
 
 def enable_writes() -> None:
